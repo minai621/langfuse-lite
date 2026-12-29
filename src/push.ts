@@ -68,25 +68,25 @@ export async function push(db: Db, opts: PushOptions) {
   const cacheKey = JSON.stringify(["push-project", base, opts.publicKey]);
   let projectId: string | null;
   if (opts.dryRun) {
-    projectId = db.get<{ value: string }>("SELECT value FROM lite_meta WHERE key = ?", cacheKey)?.value ?? null;
+    projectId = (await db.get<{ value: string }>("SELECT value FROM lite_meta WHERE key = ?", cacheKey))?.value ?? null;
   } else {
     const project = (await call("GET", "/api/public/projects"))?.data?.[0];
     if (typeof project?.id !== "string" || !project.id) throw new Error("Target returned no project ID");
     projectId = project.id;
-    db.run("INSERT OR REPLACE INTO lite_meta (key, value) VALUES (?, ?)", cacheKey, projectId);
+    (await db.run("INSERT INTO lite_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", cacheKey, projectId));
     log(`  target project: ${project.name ?? "?"} (${projectId})`);
   }
   const pending = `FROM otlp_requests r WHERE NOT EXISTS (
     SELECT 1 FROM otlp_deliveries d WHERE d.base_url = ? AND d.project_id = ? AND d.request_id = r.id
   )`;
-  const totals = db.get<{ requests: number; spans: number; last_id: number }>(
+  const totals = (await db.get<{ requests: number; spans: number; last_id: number }>(
     `SELECT COUNT(*) AS requests, COALESCE(SUM(span_count), 0) AS spans, COALESCE(MAX(id), 0) AS last_id ${pending}`,
     base, projectId,
-  )!;
-  const counts = db.get<{ datasets: number; datasetItems: number; scores: number }>(
-    `SELECT (SELECT COUNT(*) FROM datasets) AS datasets, (SELECT COUNT(*) FROM dataset_items) AS datasetItems,
+  ))!;
+  const counts = (await db.get<{ datasets: number; datasetItems: number; scores: number }>(
+    `SELECT (SELECT COUNT(*) FROM datasets) AS datasets, (SELECT COUNT(*) FROM dataset_items) AS "datasetItems",
       (SELECT COUNT(*) FROM scores) AS scores`,
-  )!;
+  ))!;
   const report = {
     target: base,
     ...counts,
@@ -100,11 +100,11 @@ export async function push(db: Db, opts: PushOptions) {
   );
   if (opts.dryRun) return report;
 
-  const datasets = db.all<Record<string, any>>("SELECT * FROM datasets ORDER BY created_at");
-  const items = db.all<Record<string, any>>(
+  const datasets = (await db.all<Record<string, any>>("SELECT * FROM datasets ORDER BY created_at"));
+  const items = (await db.all<Record<string, any>>(
     "SELECT i.*, d.name AS dataset_name FROM dataset_items i JOIN datasets d ON d.id = i.dataset_id ORDER BY i.created_at",
-  );
-  const scores = db.all<Record<string, any>>("SELECT * FROM scores ORDER BY timestamp");
+  ));
+  const scores = (await db.all<Record<string, any>>("SELECT * FROM scores ORDER BY timestamp"));
   const datasetIds = new Map<string, string>();
   for (const d of datasets) {
     const created = await call("POST", "/api/public/v2/datasets", {
@@ -134,18 +134,18 @@ export async function push(db: Db, opts: PushOptions) {
   // request counted above even if the local server keeps ingesting more.
   let lastId = 0;
   while (lastId < totals.last_id) {
-    const r = db.get<{ id: number; content_type: string; body: Uint8Array }>(
+    const r = (await db.get<{ id: number; content_type: string; body: Uint8Array }>(
       `SELECT r.id, r.content_type, r.body ${pending} AND r.id > ? AND r.id <= ? ORDER BY r.id LIMIT 1`,
       base, projectId, lastId, totals.last_id,
-    );
+    ));
     if (!r) break;
     const resourceSpans = decodeTraceRequest(r.body, r.content_type);
     rewriteDatasetIds(resourceSpans, datasetIds);
     await call("POST", "/api/public/otel/v1/traces", encodeTraceRequestJson(resourceSpans));
-    db.tx(() => {
-      db.run("INSERT OR IGNORE INTO otlp_deliveries (base_url, project_id, request_id) VALUES (?, ?, ?)", base, projectId, r.id);
-      db.run("UPDATE otlp_requests SET pushed_at = ? WHERE id = ?", new Date().toISOString(), r.id);
-    });
+    (await db.tx(async () => {
+      await db.run("INSERT INTO otlp_deliveries (base_url, project_id, request_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", base, projectId, r.id);
+      await db.run("UPDATE otlp_requests SET pushed_at = ? WHERE id = ?", new Date().toISOString(), r.id);
+    }));
     lastId = r.id;
   }
   if (totals.requests) log(`  spans done`);

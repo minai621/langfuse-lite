@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // langfuse-lite command line. `serve` runs the server; the other commands read
-// the SQLite file directly, so they work whether or not the server is running.
+// the database directly, so they work whether or not the server is running.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -19,8 +19,7 @@ export const VERSION: string = pkg.version;
 
 const HELP = `langfuse-lite ${VERSION} (Langfuse ${LANGFUSE_VERSION} data model)
 
-A local Langfuse for experiment runs and agent tracing: one process, one SQLite
-file. Point the Langfuse SDKs (or any OpenTelemetry exporter) at it with
+A local Langfuse with PostgreSQL or SQLite storage. Point the Langfuse SDKs (or any OpenTelemetry exporter) at it with
 LANGFUSE_BASE_URL=http://localhost:3000 (any keys work).
 
 Data model (Langfuse v4): observations. Observations that belong together share a
@@ -45,7 +44,7 @@ Commands:
   push --to <url>           Copy everything to a Langfuse (Cloud or self-hosted)
 
 Options:
-  --db <path>       Database file (default: $LANGFUSE_LITE_DB or ./.langfuse/lite.db)
+  --db <path>       SQLite path. For PostgreSQL set LANGFUSE_LITE_DB_FILE to a secret file containing the connection URL.
   --json            Machine-readable output
   --io              observations, tree: also print input and output
   --limit <n>       observations: how many (default 20); export: newest root observations (default 100)
@@ -54,7 +53,7 @@ Options:
                       reach the port can read and write the data, so only bind other hosts on a trusted network
   --public-key, --secret-key   push: target keys (or LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY)
 
-Telemetry: serve and push send anonymous usage counts (no trace content) to Langfuse.
+Telemetry: SQLite serve and push send anonymous usage counts (no trace content) to Langfuse.
 Turn off with TELEMETRY_ENABLED=false or DO_NOT_TRACK=1.
 `;
 
@@ -67,17 +66,32 @@ const RENAMED: Record<string, string> = {
 const COMMANDS = ["serve", "observations", "tree", "runs", "compare", "sql", "export", "push"];
 
 function dbPath(arg?: string) {
-  return path.resolve(arg ?? process.env.LANGFUSE_LITE_DB ?? path.join(process.cwd(), ".langfuse", "lite.db"));
+  const secretFile = process.env.LANGFUSE_LITE_DB_FILE;
+  const value = arg ?? process.env.LANGFUSE_LITE_DB ?? (secretFile ? fs.readFileSync(secretFile, "utf8").trim() : undefined);
+  if (value && /^postgres(ql)?:\/\//.test(value)) return value;
+  if (secretFile && arg === undefined && process.env.LANGFUSE_LITE_DB === undefined)
+    throw new Error("Database secret must contain a PostgreSQL URL");
+  return path.resolve(value ?? path.join(process.cwd(), ".langfuse", "lite.db"));
 }
 
 /** Only `serve` creates a database; the other commands read one that exists. */
 async function open(file: string, command: string): Promise<Db> {
+  if (/^postgres(ql)?:\/\//.test(file)) {
+    const db = await openDb(file, { readOnly: command === "sql" });
+    try {
+      if (command !== "sql") await migrate(db);
+    } catch (err) {
+      await db.close();
+      throw err;
+    }
+    return db;
+  }
   if (command === "serve") fs.mkdirSync(path.dirname(file), { recursive: true });
   else if (!fs.existsSync(file))
     throw new Error(`no database at ${file}. Start one with "langfuse-lite serve", or pass --db <path> (or set LANGFUSE_LITE_DB).`);
   if (command === "sql") return openDb(file, { readOnly: true });
   const db = await openDb(file);
-  migrate(db);
+  (await migrate(db));
   return db;
 }
 
@@ -109,10 +123,10 @@ function table(rows: Record<string, unknown>[], cols: string[]) {
 type ListOptions = { limit: number; json: boolean; io: boolean; level?: string; name?: string; type?: string;
   trace?: string; experiment?: string; since?: string };
 
-function cmdObservations(db: Db, o: ListOptions) {
+async function cmdObservations(db: Db, o: ListOptions) {
   const filtered = Boolean(o.level || o.name || o.type || o.trace || o.experiment || o.since);
   if (!filtered) {
-    const rows = listRoots(db, o.limit);
+    const rows = (await listRoots(db, o.limit));
     if (o.json) return console.log(JSON.stringify(rows, null, 2));
     if (!rows.length)
       return console.log("No observations yet. Point an SDK at the server: LANGFUSE_BASE_URL=http://localhost:3000");
@@ -137,7 +151,7 @@ function cmdObservations(db: Db, o: ListOptions) {
     console.log(`\n${rows.length} root observations. Drill into one: langfuse-lite tree <trace_id>`);
     return;
   }
-  const rows = findObservations(db, o, o.limit);
+  const rows = (await findObservations(db, o, o.limit));
   const all = new Set(["core", "basic", "time", "io", "model", "usage"]);
   if (o.json) return console.log(JSON.stringify(rows.map((r) => formatObservation(r, all)), null, 2));
   if (!rows.length) return console.log("No observations match.");
@@ -162,13 +176,13 @@ function cmdObservations(db: Db, o: ListOptions) {
   );
 }
 
-function cmdTree(db: Db, id: string | undefined, o: { json: boolean; io: boolean }) {
+async function cmdTree(db: Db, id: string | undefined, o: { json: boolean; io: boolean }) {
   if (!id) throw new Error("usage: langfuse-lite tree <trace id, or the id of one of its observations>");
-  const match = db.all<{ trace_id: string }>(
-    "SELECT DISTINCT trace_id FROM observations WHERE trace_id LIKE ? || '%' OR id = ? LIMIT 2", id, id);
+  const match = (await db.all<{ trace_id: string }>(
+    "SELECT DISTINCT trace_id FROM observations WHERE trace_id LIKE ? || '%' OR id = ? LIMIT 2", id, id));
   if (!match.length) throw new Error(`no observations with trace id or id ${id}`);
   if (match.length > 1) throw new Error(`"${id}" matches more than one trace id; give more characters`);
-  const tree = observationTree(db, match[0].trace_id)!;
+  const tree = (await observationTree(db, match[0].trace_id))!;
   if (o.json) return console.log(JSON.stringify(tree, null, 2));
   const obs = tree.observations as any[];
   const scores = tree.scores as any[];
@@ -177,10 +191,10 @@ function cmdTree(db: Db, id: string | undefined, o: { json: boolean; io: boolean
   const tokens = obs.reduce((a, x) => a + (x.totalUsage || 0), 0);
   const cost = obs.reduce((a, x) => a + (x.totalCost || 0), 0);
   const errors = obs.filter((x) => x.level === "ERROR").length;
-  const meta = db.get<Record<string, any>>(
+  const meta = (await db.get<Record<string, any>>(
     "SELECT MAX(trace_name) AS name, MAX(user_id) AS user_id, MAX(session_id) AS session_id FROM observations WHERE trace_id = ?",
     tree.traceId,
-  )!;
+  ))!;
   const head = [
     `trace id ${tree.traceId}`,
     meta.name,
@@ -229,8 +243,8 @@ function cmdTree(db: Db, id: string | undefined, o: { json: boolean; io: boolean
     );
 }
 
-function cmdRuns(db: Db, o: { json: boolean }) {
-  const runs = experimentSummaries(db);
+async function cmdRuns(db: Db, o: { json: boolean }) {
+  const runs = (await experimentSummaries(db));
   if (o.json) return console.log(JSON.stringify(runs, null, 2));
   if (!runs.length) return console.log("No experiment runs yet. Run one with the SDK's run_experiment.");
   console.log(
@@ -252,9 +266,9 @@ function cmdRuns(db: Db, o: { json: boolean }) {
   );
 }
 
-function cmdCompare(db: Db, refs: string[], o: { json: boolean }) {
+async function cmdCompare(db: Db, refs: string[], o: { json: boolean }) {
   if (!refs.length) throw new Error("usage: langfuse-lite compare <run> [<run>...]");
-  const result = compareRuns(db, refs);
+  const result = (await compareRuns(db, refs));
   if (o.json) return console.log(JSON.stringify(result, null, 2));
   result.runs.forEach((r, i) =>
     console.log(`[${i + 1}] ${r.name} (${r.id})  ${Object.entries(r.summary).map(([k, v]) => `${k}=${typeof v === "number" ? +v.toFixed(3) : v}`).join(" ")}`),
@@ -270,22 +284,22 @@ function cmdCompare(db: Db, refs: string[], o: { json: boolean }) {
   }
 }
 
-function cmdSql(db: Db, query: string | undefined, o: { json: boolean }) {
+async function cmdSql(db: Db, query: string | undefined, o: { json: boolean }) {
   if (!query) throw new Error('usage: langfuse-lite sql "SELECT ..."');
   if (!/^\s*(select|with|pragma|explain)\b/i.test(query)) throw new Error("sql runs read-only queries (SELECT/WITH/PRAGMA/EXPLAIN)");
   let rows: Record<string, unknown>[];
   // The check above is a hint for a clear message; this is what enforces it
   // (WITH … DELETE and writing PRAGMAs pass the check).
-  db.exec("PRAGMA query_only = ON");
+  if (db.dialect === "sqlite") await db.exec("PRAGMA query_only = ON");
   try {
-    rows = db.all<Record<string, unknown>>(query);
+    rows = (await db.all<Record<string, unknown>>(query));
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     if (/readonly|read-only/i.test(message)) throw new Error("sql runs read-only queries; this one writes to the database");
     if (/no such (table|column)/.test(message)) {
-      const tables = db.all<{ name: string; type: string }>(
+      const tables = (await db.all<{ name: string; type: string }>(
         "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' AND name != 'lite_meta' ORDER BY name",
-      );
+      ));
       const v4 = /no such table: traces\b/.test(message)
         ? "\n  like Langfuse v4 there is no traces table: group observations by trace_id, e.g." +
           "\n  SELECT trace_id, MAX(trace_name), COUNT(*), SUM(level = 'ERROR') FROM observations GROUP BY trace_id"
@@ -342,16 +356,16 @@ export async function main(argv = process.argv.slice(2)) {
     switch (command) {
       case "serve": {
         const server = await serve(db, { host: o.host!, port });
-        console.log(`langfuse-lite ${VERSION} listening on ${server.url}  (data: ${file})`);
+        console.log(`langfuse-lite ${VERSION} listening on ${server.url}  (storage: ${db.dialect})`);
         console.log(`  LANGFUSE_BASE_URL=${server.url} LANGFUSE_PUBLIC_KEY=pk-lf-local LANGFUSE_SECRET_KEY=sk-lf-local`);
-        if (!isLoopback(o.host!))
+        if (!isLoopback(o.host!) && !process.env.LANGFUSE_LITE_RELAY_KEY_FILE)
           console.error(`warning: listening on ${o.host}, not only on this machine. langfuse-lite has no authentication: anyone who can reach this port can read and write the data. ${SHARE_HINT}`);
         // Past the hard limits this is a warning; a growing project gets one plain line, once.
-        const size = sizeStatus(db);
+        const size = (await sizeStatus(db));
         if (size.level === "large") console.error(`warning: ${size.note}`);
         else if (size.level === "growing") console.log(`  ${size.note}`);
-        if (telemetryEnabled()) console.log(`  ${TELEMETRY_NOTICE}`);
-        const stopTelemetry = startServeTelemetry(db, { loopback: isLoopback(o.host!) });
+        if (db.dialect !== "postgres" && telemetryEnabled()) console.log(`  ${TELEMETRY_NOTICE}`);
+        const stopTelemetry = (await startServeTelemetry(db, { loopback: isLoopback(o.host!) }));
         await new Promise<void>((resolve) => {
           const stop = () => resolve();
           process.once("SIGINT", stop);
@@ -362,21 +376,21 @@ export async function main(argv = process.argv.slice(2)) {
         return;
       }
       case "observations":
-        return cmdObservations(db, {
+        return (await cmdObservations(db, {
           limit: limit(20), json: o.json!, io: o.io!, level: o.level, name: o.name, type: o.type,
           trace: o.trace, experiment: o.experiment, since: o.since,
-        });
+        }));
       case "tree":
-        return cmdTree(db, rest[0], { json: o.json!, io: o.io! });
+        return (await cmdTree(db, rest[0], { json: o.json!, io: o.io! }));
       case "runs":
-        return cmdRuns(db, { json: o.json! });
+        return (await cmdRuns(db, { json: o.json! }));
       case "compare":
-        return cmdCompare(db, rest, { json: o.json! });
+        return (await cmdCompare(db, rest, { json: o.json! }));
       case "sql":
-        return cmdSql(db, rest.join(" "), { json: o.json! });
+        return (await cmdSql(db, rest.join(" "), { json: o.json! }));
       case "export": {
         const out = path.resolve(o.out ?? "langfuse-lite.html");
-        const { html, groups, runs } = exportViewer(db, limit(100));
+        const { html, groups, runs } = (await exportViewer(db, limit(100)));
         fs.writeFileSync(out, html);
         console.log(`Wrote ${out}: ${groups} observation trees, ${runs} experiment runs, ${(html.length / 1024).toFixed(0)} KB. Open it in a browser; no server needed.`);
         return;
@@ -394,7 +408,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
     }
   } finally {
-    db.close();
+    (await db.close());
   }
 }
 

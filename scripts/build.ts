@@ -30,6 +30,20 @@ chmodSync("dist/cli.js", 0o755);
 
 // The bundle and the executables contain these; their licenses ship alongside.
 const notices: [string, string][] = [
+  ["xtend", "node_modules/xtend/LICENSE"],
+  ["split2", "node_modules/split2/LICENSE"],
+  ["postgres-interval", "node_modules/postgres-interval/license"],
+  ["postgres-date", "node_modules/postgres-date/license"],
+  ["postgres-bytea", "node_modules/postgres-bytea/license"],
+  ["postgres-array", "node_modules/postgres-array/license"],
+  ["pgpass", "node_modules/pgpass/README.md"],
+  ["pg-types", "node_modules/pg-types/README.md"],
+  ["pg-protocol", "node_modules/pg-protocol/LICENSE"],
+  ["pg-pool", "node_modules/pg-pool/LICENSE"],
+  ["pg-int8", "node_modules/pg-int8/LICENSE"],
+  ["pg-connection-string", "node_modules/pg-connection-string/LICENSE"],
+  ["pg-cloudflare", "node_modules/pg-cloudflare/LICENSE"],
+  ["pg", "node_modules/pg/LICENSE"],
   ["Langfuse (vendor/langfuse: OTel conversion, cost calculation, model prices)", "vendor/LICENSE-langfuse"],
   ["Lucide icons (observation type icons in the viewer)", "vendor/LICENSE-lucide"],
   ["Lodash", "node_modules/lodash/LICENSE"],

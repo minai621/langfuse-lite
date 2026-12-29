@@ -3,3 +3,7 @@ declare module "*/LANGFUSE_VERSION" {
   const text: string;
   export default text;
 }
+declare module "*.sql" {
+  const text: string;
+  export default text;
+}

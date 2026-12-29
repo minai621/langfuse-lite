@@ -29,27 +29,27 @@ export function decodeTraceRequest(body: Uint8Array, contentType: string): Resou
 export type SdkHeaders = { publicKey?: string; sdkName?: string; sdkVersion?: string };
 
 /** Stores one OTLP request and its spans; returns the number of observations written. */
-export function ingestTraceRequest(
+export async function ingestTraceRequest(
   db: Db,
   body: Uint8Array,
   contentType: string,
   headers: SdkHeaders,
   resourceSpans: ResourceSpans[] = decodeTraceRequest(body, contentType),
-): number {
+): Promise<number> {
   const observations = processSpans(resourceSpans, headers);
-  return db.tx(() => {
-    db.run(
-      "INSERT INTO otlp_requests (received_at, content_type, headers, body, span_count) VALUES (?, ?, ?, ?, ?)",
+  return (await db.tx(async () => {
+    const inserted = (await db.get<{id:number}>(
+      "INSERT INTO otlp_requests (received_at, content_type, headers, body, span_count) VALUES (?, ?, ?, ?, ?) RETURNING id",
       now(),
       contentType.includes("json") ? "application/json" : "application/x-protobuf",
       json(headers),
       body,
       observations.length,
-    );
-    const requestId = (db.get<{ id: number }>("SELECT last_insert_rowid() AS id") as { id: number }).id;
-    for (const o of observations) writeObservation(db, o, requestId);
+    ));
+    const requestId = inserted!.id;
+    for (const o of observations) (await writeObservation(db, o, requestId));
     return observations.length;
-  });
+  }));
 }
 
 const parseModelParameters = (value: unknown) => {
@@ -86,7 +86,7 @@ const UPSERT = `INSERT INTO observations (${COLUMNS.join(", ")}) VALUES (${COLUM
     .map((c) => `${c} = excluded.${c}`)
     .join(", ")}`;
 
-function writeObservation(db: Db, e: LangfuseEvent, requestId: number) {
+async function writeObservation(db: Db, e: LangfuseEvent, requestId: number) {
   const ev = e as Record<string, any>;
   const modelParameters = parseModelParameters(ev.modelParameters);
   const metadata = ev.metadata ?? {};
@@ -166,5 +166,5 @@ function writeObservation(db: Db, e: LangfuseEvent, requestId: number) {
     created_at: t,
     updated_at: t,
   };
-  db.run(UPSERT, ...COLUMNS.map((c) => row[c]));
+  (await db.run(UPSERT, ...COLUMNS.map((c) => row[c])));
 }

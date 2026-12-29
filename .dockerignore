@@ -1,0 +1,7 @@
+*
+!dist/
+dist/*
+!dist/cli.js
+!dist/THIRD_PARTY_NOTICES.md
+!LICENSE
+!Dockerfile

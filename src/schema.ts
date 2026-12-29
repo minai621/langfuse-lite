@@ -1,3 +1,4 @@
+import postgresSchema from "./postgres.sql" with { type: "text" };
 // The SQLite schema, on Langfuse v4's data model: `observations` holds one row
 // per observation. Observations that belong together share a trace_id; trace-level
 // attributes (trace_name, user_id, session_id, tags) sit on the observations that
@@ -163,16 +164,16 @@ CREATE INDEX IF NOT EXISTS dataset_items_dataset ON dataset_items (dataset_id, c
 
 /** Schema 1 (builds before the rename) stored observations as `events`, with a
  * `traces` and an `observations` view on top. Renames in place. */
-function migrateFromV1(db: Db) {
-  for (const v of db.all<{ name: string }>(
+async function migrateFromV1(db: Db) {
+  for (const v of await db.all<{ name: string }>(
     "SELECT name FROM sqlite_master WHERE type = 'view' AND name IN ('traces', 'observations')",
   ))
-    db.exec(`DROP VIEW ${v.name}`);
-  const hasEvents = db.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'");
-  const hasObservations = db.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations'");
+    await db.exec(`DROP VIEW ${v.name}`);
+  const hasEvents = await db.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'");
+  const hasObservations = await db.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations'");
   if (!hasEvents || hasObservations) return;
-  db.tx(() => {
-    db.exec(`ALTER TABLE events RENAME TO observations;
+  await db.tx(async () => {
+    await db.exec(`ALTER TABLE events RENAME TO observations;
       ALTER TABLE observations RENAME COLUMN parent_span_id TO parent_observation_id;
       ALTER TABLE observations RENAME COLUMN provided_model_name TO model;
       ALTER TABLE observations RENAME COLUMN model_id TO internal_model_id;
@@ -180,15 +181,14 @@ function migrateFromV1(db: Db) {
       DROP INDEX IF EXISTS events_trace; DROP INDEX IF EXISTS events_start;
       DROP INDEX IF EXISTS events_session; DROP INDEX IF EXISTS events_experiment;`);
     for (const [name, type, expr] of DERIVED)
-      db.exec(`ALTER TABLE observations ADD COLUMN ${name} ${type} GENERATED ALWAYS AS (${expr}) VIRTUAL`);
+      await db.exec(`ALTER TABLE observations ADD COLUMN ${name} ${type} GENERATED ALWAYS AS (${expr}) VIRTUAL`);
   });
 }
 
-export function migrate(db: Db) {
-  migrateFromV1(db);
-  db.exec(DDL);
-  // Only write when it changes: read commands should not need the write lock a busy server holds.
-  const stored = db.get<{ value: string }>("SELECT value FROM lite_meta WHERE key = 'schema_version'")?.value;
-  if (stored !== String(SCHEMA_VERSION))
-    db.run("INSERT OR REPLACE INTO lite_meta (key, value) VALUES ('schema_version', ?)", String(SCHEMA_VERSION));
+export async function migrate(db: Db) {
+  if (db.dialect === "postgres") await db.exec(postgresSchema);
+  else { await migrateFromV1(db); await db.exec(DDL); }
+  const stored = await db.get<{ value: string }>("SELECT value FROM lite_meta WHERE key = 'schema_version'");
+  if (stored?.value !== String(SCHEMA_VERSION))
+    await db.run("INSERT INTO lite_meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", String(SCHEMA_VERSION));
 }

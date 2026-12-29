@@ -15,9 +15,12 @@ import { serve, type Server } from "../src/server";
 import { capture, capturePush, POSTHOG_KEY, postViaProxy, proxyFor, startServeTelemetry, telemetryEnabled } from "../src/telemetry";
 import { createServer } from "node:http";
 
+// These exercise SQLite file metadata, locks or telemetry from the SQLite CLI fixture.
+const sqliteOnly = process.env.TEST_POSTGRES_URL ? test.skip : test;
 let dir: string;
 let db: Db;
 let server: Server;
+let pgCleanup: (() => Promise<void>) | undefined;
 const auth = { authorization: "Basic " + btoa("pk-test:sk-test") };
 const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
   const res = await fetch(server.url + path, {
@@ -31,13 +34,25 @@ const call = async (method: string, path: string, body?: unknown, headers: Recor
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "langfuse-lite-test-"));
-  db = await openDb(join(dir, "lite.db"));
-  migrate(db);
+  let dbPath = join(dir, "lite.db");
+  if (process.env.TEST_POSTGRES_URL) {
+    const { Pool } = await import("pg");
+    const admin = new Pool({ connectionString: process.env.TEST_POSTGRES_URL });
+    const schema = "api_" + crypto.randomUUID().replace(/-/g, "");
+    await admin.query('CREATE SCHEMA "' + schema + '"');
+    const url = new URL(process.env.TEST_POSTGRES_URL);
+    url.searchParams.set("options", "-c search_path=" + schema);
+    dbPath = url.toString();
+    pgCleanup = async () => { await admin.query('DROP SCHEMA "' + schema + '" CASCADE'); await admin.end(); };
+  }
+  db = await openDb(dbPath);
+  (await migrate(db));
   server = await serve(db, { host: "127.0.0.1", port: 0 });
 });
 afterAll(async () => {
   await server.stop();
-  db.close();
+  (await db.close());
+  await pgCleanup?.();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -103,7 +118,7 @@ describe("OTLP ingestion", () => {
     expect(gen.usageDetails).toEqual({ input: 1000, output: 100, total: 1100 });
     expect(gen.totalCost).toBeCloseTo(1000 * 0.0000025 + 100 * 0.00001, 10);
     expect(gen.latency).toBeCloseTo(0.8, 5);
-    const raw = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM otlp_requests WHERE content_type = 'application/x-protobuf'");
+    const raw = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM otlp_requests WHERE content_type = 'application/x-protobuf'"));
     expect(raw!.n).toBeGreaterThan(0);
   });
 
@@ -232,7 +247,7 @@ describe("misc", () => {
   });
 
   test("datasets tab: items with run counts and the runs made on the dataset", async () => {
-    const dsId = db.get<{ id: string }>("SELECT id FROM datasets WHERE name = 'ds'")!.id;
+    const dsId = (await db.get<{ id: string }>("SELECT id FROM datasets WHERE name = 'ds'"))!.id;
     const attr = (key: string, v: string) => ({ key, value: { stringValue: v } });
     await call("POST", "/api/public/otel/v1/traces", {
       resourceSpans: [{ scopeSpans: [{ scope: { name: "langfuse-sdk" }, spans: [{
@@ -250,12 +265,12 @@ describe("misc", () => {
     expect((await call("GET", "/api/lite/datasets/nope")).status).toBe(404);
   });
 
-  test("one observations table with Langfuse's field names and derived usage, cost and latency", () => {
-    const obs = db.all<Record<string, any>>("SELECT * FROM observations WHERE trace_id = '11111111111111111111111111111111' AND type = 'GENERATION'");
+  sqliteOnly("one observations table with Langfuse's field names and derived usage, cost and latency", async () => {
+    const obs = (await db.all<Record<string, any>>("SELECT * FROM observations WHERE trace_id = '11111111111111111111111111111111' AND type = 'GENERATION'"));
     expect(obs[0]).toMatchObject({ name: "chat gpt-4o", model: "gpt-4o", level: "ERROR", parent_observation_id: "aaaaaaaaaaaaaaaa",
       input_usage: 1000, output_usage: 100, total_usage: 1100 });
     expect(obs[0].latency_ms).toBeCloseTo(800, 0);
-    const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").map((t) => t.name);
+    const tables = (await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")).map((t) => t.name);
     expect(tables).toContain("observations");
     expect(tables).not.toContain("traces");
     expect(tables).not.toContain("events");
@@ -272,7 +287,7 @@ describe("misc", () => {
 
   test("a database from before the rename migrates in place", async () => {
     const old = await openDb(join(dir, "v1.db"));
-    old.exec(`CREATE TABLE events (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_span_id TEXT, name TEXT NOT NULL,
+    (await old.exec(`CREATE TABLE events (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_span_id TEXT, name TEXT NOT NULL,
       type TEXT NOT NULL, environment TEXT NOT NULL, version TEXT, release TEXT, tags TEXT NOT NULL, public INTEGER NOT NULL,
       is_app_root INTEGER NOT NULL, trace_name TEXT, user_id TEXT, session_id TEXT, level TEXT NOT NULL, status_message TEXT,
       start_time TEXT NOT NULL, end_time TEXT, completion_start_time TEXT, prompt_name TEXT, prompt_version INTEGER, model_id TEXT,
@@ -289,17 +304,17 @@ describe("misc", () => {
       INSERT INTO events VALUES ('s1','t1',NULL,'root','SPAN','default',NULL,NULL,'[]',0,0,NULL,NULL,NULL,'DEFAULT',NULL,
         '2026-01-01T00:00:00.000Z','2026-01-01T00:00:01.000Z',NULL,NULL,NULL,NULL,'gpt-4o','{}','{}','{"input":5,"total":5}','{}','{}',
         NULL,NULL,NULL,'{}','[]','[]',NULL,NULL,'{}',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'{}',NULL,NULL,
-        NULL,NULL,NULL,NULL,'{}',NULL,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');`);
-    migrate(old);
-    expect(old.get("SELECT model, parent_observation_id, input_usage, latency_ms FROM observations WHERE id = 's1'"))
+        NULL,NULL,NULL,NULL,'{}',NULL,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');`));
+    (await migrate(old));
+    expect((await old.get("SELECT model, parent_observation_id, input_usage, latency_ms FROM observations WHERE id = 's1'")))
       .toEqual({ model: "gpt-4o", parent_observation_id: null, input_usage: 5, latency_ms: 1000 });
-    expect(old.get("SELECT 1 AS x FROM sqlite_master WHERE name IN ('events', 'traces')")).toBeUndefined();
-    migrate(old); // and every later start
-    expect(old.get("SELECT COUNT(*) AS n FROM observations")).toEqual({ n: 1 });
-    old.close();
+    expect((await old.get("SELECT 1 AS x FROM sqlite_master WHERE name IN ('events', 'traces')"))).toBeUndefined();
+    (await migrate(old)); // and every later start
+    expect((await old.get("SELECT COUNT(*) AS n FROM observations"))).toEqual({ n: 1 });
+    (await old.close());
   });
 
-  test("load errors tell the user where to go for more volume", async () => {
+  sqliteOnly("load errors tell the user where to go for more volume", async () => {
     const big = new Request("http://lite/api/public/otel/v1/traces", {
       method: "POST", headers: { "content-type": "application/json", "content-length": String(70 * 1024 * 1024) }, body: "{}",
     });
@@ -325,18 +340,18 @@ describe("misc", () => {
     const writer = await openDb(path);
     const locker = await openDb(path);
     try {
-      writer.exec("CREATE TABLE entries (value INTEGER); PRAGMA busy_timeout = 1");
-      locker.exec("BEGIN IMMEDIATE");
-      expect(() => writer.tx(() => writer.run("INSERT INTO entries VALUES (1)"))).toThrow(/locked|busy/i);
-      locker.exec("ROLLBACK");
-      expect(() => writer.tx(() => {
-        writer.run("INSERT INTO entries VALUES (2)");
+      (await writer.exec("CREATE TABLE entries (value INTEGER); PRAGMA busy_timeout = 1"));
+      (await locker.exec("BEGIN IMMEDIATE"));
+      await expect(writer.tx(async () => writer.run("INSERT INTO entries VALUES (1)"))).rejects.toThrow(/locked|busy/i);
+      (await locker.exec("ROLLBACK"));
+      await expect(writer.tx(async () => {
+        (await writer.run("INSERT INTO entries VALUES (2)"));
         throw new Error("cancel transaction");
-      })).toThrow("cancel transaction");
-      expect(writer.all("SELECT * FROM entries")).toEqual([]);
+      })).rejects.toThrow("cancel transaction");
+      expect((await writer.all("SELECT * FROM entries"))).toEqual([]);
     } finally {
-      locker.close();
-      writer.close();
+      (await locker.close());
+      (await writer.close());
     }
   });
 
@@ -344,18 +359,18 @@ describe("misc", () => {
     const path = join(dir, "readonly.db");
     const writer = await openDb(path);
     try {
-      writer.exec("CREATE TABLE entries (value INTEGER); INSERT INTO entries VALUES (7)");
+      (await writer.exec("CREATE TABLE entries (value INTEGER); INSERT INTO entries VALUES (7)"));
       const sql = (query: string) => Bun.spawnSync(["bun", "src/cli.ts", "sql", query, "--json", "--db", path]);
       const read = sql("SELECT value FROM entries");
       expect(read.exitCode).toBe(0);
       expect(JSON.parse(read.stdout.toString())).toEqual([{ value: 7 }]);
       expect(sql("WITH candidate AS (SELECT 8) INSERT INTO entries SELECT * FROM candidate").exitCode).toBe(1);
       expect(sql("PRAGMA user_version = 3").exitCode).toBe(1);
-      expect(writer.all("SELECT * FROM entries")).toEqual([{ value: 7 }]);
-      expect(writer.get("PRAGMA user_version")).toEqual({ user_version: 0 });
-      expect(writer.all("SELECT name FROM sqlite_schema WHERE type = 'table'")).toEqual([{ name: "entries" }]);
+      expect((await writer.all("SELECT * FROM entries"))).toEqual([{ value: 7 }]);
+      expect((await writer.get("PRAGMA user_version"))).toEqual({ user_version: 0 });
+      expect((await writer.all("SELECT name FROM sqlite_schema WHERE type = 'table'"))).toEqual([{ name: "entries" }]);
     } finally {
-      writer.close();
+      (await writer.close());
     }
   });
 
@@ -368,7 +383,7 @@ describe("misc", () => {
   test("export embeds the viewer's data in one HTML file", async () => {
     const label = "Budget $& $$ $` $' </script>";
     await call("POST", "/api/public/v2/datasets", { name: "ds", description: label });
-    const { html, groups, runs } = exportViewer(db, 100);
+    const { html, groups, runs } = (await exportViewer(db, 100));
     expect(groups).toBeGreaterThan(0);
     expect(runs).toBeGreaterThan(0);
     const json = html.match(/window\.__LITE_DATA__ = (.*?);<\/script>/s)![1];
@@ -413,7 +428,7 @@ describe("misc", () => {
   });
 
   test("push replays spans as OTLP/JSON and rewrites local dataset ids", async () => {
-    const localId = db.get<{ id: string }>("SELECT id FROM datasets WHERE name = 'ds'")!.id;
+    const localId = (await db.get<{ id: string }>("SELECT id FROM datasets WHERE name = 'ds'"))!.id;
     // A span that references the local dataset id, as the SDK's experiment runner does.
     await call("POST", "/api/public/otel/v1/traces", {
       resourceSpans: [{ scopeSpans: [{ scope: { name: "langfuse-sdk" }, spans: [{
@@ -439,7 +454,7 @@ describe("misc", () => {
     try {
       const opts = { baseUrl: `http://127.0.0.1:${target.port}`, publicKey: "pk", secretKey: "sk" };
       // A legacy global timestamp cannot identify which project received the spans.
-      db.run("UPDATE otlp_requests SET pushed_at = '2026-01-01'");
+      (await db.run("UPDATE otlp_requests SET pushed_at = '2026-01-01'"));
       const estimate = await push(db, { ...opts, dryRun: true });
       expect(seen).toHaveLength(0);
       expect(estimate.otlpRequests).toBeGreaterThan(1);
@@ -481,8 +496,8 @@ describe("misc", () => {
 });
 
 describe("bad input and other sites", () => {
-  const post = (body: BodyInit, headers: Record<string, string>) =>
-    fetch(server.url + "/api/public/otel/v1/traces", { method: "POST", headers, body });
+  const post = async (body: BodyInit, headers: Record<string, string>) =>
+    (await fetch(server.url + "/api/public/otel/v1/traces", { method: "POST", headers, body }));
 
   test("requests that cannot be read answer 4xx, not 500", async () => {
     expect((await post("garbage!!", { "content-type": "application/x-protobuf" })).status).toBe(400);
@@ -493,7 +508,7 @@ describe("bad input and other sites", () => {
     const badTime = await call("POST", "/api/public/scores", { name: "x", value: 1, traceId: "t", timestamp: "nope" });
     expect(badTime.status).toBe(400);
     // Nothing of the above was stored as a raw request.
-    expect(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM otlp_requests WHERE span_count = 0")!.n).toBe(0);
+    expect((await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM otlp_requests WHERE span_count = 0"))!.n).toBe(0);
   });
 
   test("a compressed body is limited by its decompressed size", async () => {
@@ -506,7 +521,7 @@ describe("bad input and other sites", () => {
   test("web pages from other sites are refused; the viewer and SDKs are not", async () => {
     const crossSite = await call("POST", "/api/public/v2/datasets", { name: "csrf" }, { origin: "https://evil.example", "content-type": "text/plain" });
     expect(crossSite.status).toBe(403);
-    expect(db.get("SELECT 1 FROM datasets WHERE name = 'csrf'")).toBeUndefined();
+    expect((await db.get("SELECT 1 FROM datasets WHERE name = 'csrf'"))).toBeUndefined();
     expect((await call("GET", "/api/lite/roots", undefined, { origin: "null" })).status).toBe(403);
     expect((await call("GET", "/api/lite/roots", undefined, { origin: server.url })).status).toBe(200);
     expect((await call("GET", "/api/lite/roots")).status).toBe(200);
@@ -528,7 +543,7 @@ describe("bad input and other sites", () => {
   test("export keeps `$` sequences and line separators in the data intact", async () => {
     const tricky = "costs $$5, $& and $' and $`   </script><script>alert(1)</script>";
     await call("POST", "/api/public/scores", { id: "tricky", name: "note", value: "ok", traceId: "11111111111111111111111111111111", comment: tricky });
-    const { html } = exportViewer(db, 100);
+    const { html } = (await exportViewer(db, 100));
     // The first script is the data, the second the viewer: markup added to the viewer must not add one.
     expect(html.match(/<script\b/g)!.length).toBe(2);
     const data = JSON.parse(html.match(/window\.__LITE_DATA__ = (.*?);<\/script>/s)![1]);
@@ -545,21 +560,21 @@ describe("CLI", () => {
     return { code: run.exitCode, out: new TextDecoder().decode(run.stdout), err: new TextDecoder().decode(run.stderr) };
   };
 
-  test("sql cannot write, whatever the statement starts with", () => {
+  sqliteOnly("sql cannot write, whatever the statement starts with", async () => {
     const file = join(dir, "lite.db");
-    const before = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM scores")!.n;
+    const before = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM scores"))!.n;
     expect(before).toBeGreaterThan(0);
     for (const query of ["WITH x AS (SELECT 1) DELETE FROM scores", "DELETE FROM scores", "PRAGMA user_version = 7"]) {
       const run = cli("sql", query, "--db", file);
       expect(run.code).toBe(1);
       expect(run.err).toContain("read-only");
     }
-    expect(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM scores")!.n).toBe(before);
-    expect(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version).toBe(0);
+    expect((await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM scores"))!.n).toBe(before);
+    expect((await db.get<{ user_version: number }>("PRAGMA user_version"))!.user_version).toBe(0);
     expect(cli("sql", "SELECT COUNT(*) AS n FROM scores", "--db", file, "--json").out).toContain(`"n": ${before}`);
   });
 
-  test("read commands do not create a database; bad options are named", () => {
+  sqliteOnly("read commands do not create a database; bad options are named", () => {
     const missing = join(dir, "nowhere", "lite.db");
     const run = cli("runs", "--db", missing);
     expect(run.code).toBe(1);
@@ -589,9 +604,9 @@ describe("telemetry", () => {
     expect(telemetryEnabled({ ...key, CI: "true" })).toBe(false);
   });
 
-  test("serve reports the start, then the first data of the session; counts only", async () => {
+  sqliteOnly("serve reports the start, then the first data of the session; counts only", async () => {
     const r = receiver();
-    const stop = startServeTelemetry(db, { loopback: true, firstDataDelayMs: 30 }, r.env);
+    const stop = await startServeTelemetry(db, { loopback: true, firstDataDelayMs: 30 }, r.env);
     try {
       await until(() => r.events.length >= 1);
       expect(r.events.map((e) => e.event)).toEqual(["langfuse_lite:serve_started"]);
@@ -622,7 +637,7 @@ describe("telemetry", () => {
     }
   });
 
-  test("push reports counts and whether the target is Langfuse Cloud, never the host", async () => {
+  sqliteOnly("push reports counts and whether the target is Langfuse Cloud, never the host", async () => {
     const r = receiver();
     try {
       await capturePush(db, "https://langfuse.internal.example", { datasets: 1, datasetItems: 2, spans: 3, scores: 4 }, r.env);

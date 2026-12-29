@@ -1,6 +1,7 @@
 // Starts the API on Bun.serve when running under Bun, otherwise on node:http
 // with a small Request/Response bridge.
 
+import { relayGuard } from "./relay";
 import { handle, type HandleOptions } from "./api";
 import type { Db } from "./db";
 import { MAX_BODY_BYTES, SCALE_HINT } from "./limits";
@@ -15,6 +16,7 @@ export const isLoopback = (host: string) => host === "localhost" || host === "::
 
 export async function serve(db: Db, opts: { host: string; port: number }): Promise<Server> {
   const Bun = (globalThis as { Bun?: any }).Bun;
+  const allowed = relayGuard();
   const handleOpts: HandleOptions = { localOnly: isLoopback(opts.host) };
   const urlHost = opts.host.includes(":") && !opts.host.startsWith("[") ? `[${opts.host}]` : opts.host;
   if (Bun) {
@@ -22,13 +24,19 @@ export async function serve(db: Db, opts: { host: string; port: number }): Promi
       hostname: opts.host,
       port: opts.port,
       maxRequestBodySize: MAX_BODY,
-      fetch: (req: Request) => handle(db, req, handleOpts),
+      fetch: (req: Request) => allowed(req.method, new URL(req.url).pathname, req.headers.get("x-lite-relay"))
+        ? handle(db, req, handleOpts) : new Response(null, { status: 403 }),
     });
     return { url: `http://${urlHost}:${s.port}`, port: s.port, stop: async () => s.stop(true) };
   }
   const http = await import("node:http");
   const server = http.createServer(async (req, res) => {
     try {
+      const key = req.headers["x-lite-relay"];
+      if (!allowed(req.method ?? "GET", req.url ?? "/", typeof key === "string" ? key : null)) {
+        res.writeHead(403).end();
+        return;
+      }
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const chunk of req) {

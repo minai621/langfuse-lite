@@ -1,3 +1,16 @@
+# PostgreSQL edition
+
+This fork follows Langfuse Lite v0.1.2. The original SQLite workflow is still available. The PostgreSQL server was tested on Node 26 and PostgreSQL 18. The upstream documentation below describes the SQLite edition.
+
+1. Create an empty UTF-8 database owned by an application user. Use a dedicated database, not a schema shared with another application.
+2. Run `npm ci --ignore-scripts` and `bun run build`. Set `LANGFUSE_LITE_DB_FILE` to a protected file containing the PostgreSQL connection URL. The server creates its schema at startup. PostgreSQL mode disables telemetry.
+3. Run `node dist/cli.js serve`. For a container build run `docker build -t langfuse-lite-pg .` after building the bundle. Bind only to trusted networks. Set `LANGFUSE_LITE_RELAY_KEY_FILE` to a mounted secret of at least 32 bytes when serving behind a trusted relay. The relay must replace any client-supplied `X-Lite-Relay` header with the secret. Only GET /api/public/health is exempt. This does not implement end-user authentication.
+4. Test with `bun test test/` and repeat with `TEST_POSTGRES_URL` set to a disposable PostgreSQL server. Tests create and drop a private schema. PostgreSQL uses the same public API and text columns, stores binary OTLP bodies in bytea and derives costs and usage in stored generated columns.
+
+Existing SQLite v3 data requires an explicit transfer. `scripts/sqlite-copy.py` is a binary COPY stream producer, not an automatic migration. Use the non-generated target columns in the original order. For large OTLP bodies install the provided row triggers before COPY to bound batching. Import requests before observations, reset the request identity sequence, reconcile updates with the old writer stopped, and verify counts and content before switching traffic. Preserve the original SQLite database and WAL until recovery has been verified.
+
+---
+
 # langfuse-lite
 
 A local Langfuse for code agents: **tracing and experiment runs** in one

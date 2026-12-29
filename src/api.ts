@@ -104,12 +104,12 @@ function decodeCursor(q: URLSearchParams): Cursor | null {
 }
 
 /** Keyset page over rows ordered by (timeColumn DESC, id DESC). */
-function page<T extends Record<string, unknown>>(
+async function page<T extends Record<string, unknown>>(
   db: Db,
   sql: { from: string; where: string[]; params: Param[]; time: string; id: string; select?: string },
   q: URLSearchParams,
   limit: number,
-): { rows: T[]; cursor?: string } {
+): Promise<{ rows: T[]; cursor?: string }> {
   const where = [...sql.where];
   const params = [...sql.params];
   const cursor = decodeCursor(q);
@@ -117,12 +117,12 @@ function page<T extends Record<string, unknown>>(
     where.push(`(${sql.time} < ? OR (${sql.time} = ? AND ${sql.id} < ?))`);
     params.push(cursor.t, cursor.t, cursor.id);
   }
-  const rows = db.all<T>(
+  const rows = (await db.all<T>(
     `SELECT ${sql.select ?? "*"} FROM ${sql.from} ${where.length ? "WHERE " + where.join(" AND ") : ""}
      ORDER BY ${sql.time} DESC, ${sql.id} DESC LIMIT ?`,
     ...params,
     limit + 1,
-  );
+  ));
   if (rows.length <= limit) return { rows };
   rows.length = limit;
   const last = rows[limit - 1] as Record<string, unknown>;
@@ -228,7 +228,7 @@ export function formatObservation(r: ObservationRow, fields: Set<string>) {
 
 const OBSERVATION_FIELDS = ["core", "basic", "time", "io", "metadata", "model", "usage", "prompt", "metrics"];
 
-function listObservations(db: Db, q: URLSearchParams) {
+async function listObservations(db: Db, q: URLSearchParams) {
   const fields = fieldsOf(q, OBSERVATION_FIELDS, ["core", "basic"]);
   const limit = limitOf(q, 50, 1000);
   const where: string[] = [];
@@ -254,12 +254,12 @@ function listObservations(db: Db, q: URLSearchParams) {
   const to = requireIsoParam(q, "toStartTime", false);
   if (from) where.push("start_time >= ?"), params.push(from);
   if (to) where.push("start_time < ?"), params.push(to);
-  const { rows, cursor } = page<ObservationRow>(
+  const { rows, cursor } = (await page<ObservationRow>(
     db,
     { from: "observations", where, params, time: "start_time", id: "id", select: "*, start_time AS __t, id AS __id" },
     q,
     limit,
-  );
+  ));
   return { data: rows.map((r) => formatObservation(r, fields)), meta: cursor ? { cursor } : {} };
 }
 
@@ -306,7 +306,7 @@ const SCORE_PARAMS = new Set([
   "source", "environment", "configId", "fromTimestamp", "toTimestamp", "queueId", "value", "operator",
 ]);
 
-function listScores(db: Db, q: URLSearchParams) {
+async function listScores(db: Db, q: URLSearchParams) {
   const unknown = [...q.keys()].filter((k) => !SCORE_PARAMS.has(k));
   if (unknown.length)
     throw new HttpError(400, "Invalid request data", [
@@ -336,16 +336,16 @@ function listScores(db: Db, q: URLSearchParams) {
   const to = requireIsoParam(q, "toTimestamp", false);
   if (from) where.push("timestamp >= ?"), params.push(from);
   if (to) where.push("timestamp < ?"), params.push(to);
-  const { rows, cursor } = page<ScoreRow>(
+  const { rows, cursor } = (await page<ScoreRow>(
     db,
     { from: "scores", where, params, time: "timestamp", id: "id", select: "*, timestamp AS __t, id AS __id" },
     q,
     limit,
-  );
+  ));
   return { data: rows.map((r) => formatScore(r, fields)), meta: { limit, ...(cursor ? { cursor } : {}) } };
 }
 
-function createScore(db: Db, b: Record<string, any>) {
+async function createScore(db: Db, b: Record<string, any>) {
   if (typeof b.name !== "string" || !b.name) throw invalid("name is required");
   if (b.value === undefined || b.value === null) throw invalid("value is required");
   const targets = [b.traceId, b.sessionId, b.datasetRunId].filter((v) => v != null && v !== "").length;
@@ -372,7 +372,7 @@ function createScore(db: Db, b: Record<string, any>) {
   const id = typeof b.id === "string" && b.id ? b.id : crypto.randomUUID();
   const t = nowIso();
   const timestamp = timestampOf(b.timestamp, "timestamp") ?? t;
-  db.run(
+  (await db.run(
     `INSERT INTO scores (id, name, value, string_value, data_type, source, trace_id, observation_id, session_id,
        dataset_run_id, comment, metadata, config_id, queue_id, environment, timestamp, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -384,7 +384,7 @@ function createScore(db: Db, b: Record<string, any>) {
     id, b.name, value, stringValue, dataType, "API", b.traceId ?? null, b.observationId ?? null,
     b.sessionId ?? null, b.datasetRunId ?? null, b.comment ?? null, JSON.stringify(b.metadata ?? {}),
     b.configId ?? null, b.queueId ?? null, b.environment ?? "default", timestamp, t, t,
-  );
+  ));
   return { id };
 }
 
@@ -418,28 +418,28 @@ const formatItem = (r: Record<string, any>) => ({
   mediaReferences: [],
 });
 
-const datasetByName = (db: Db, name: string) => db.get<DatasetRow>("SELECT * FROM datasets WHERE name = ?", name);
+const datasetByName = async (db: Db, name: string) => (await db.get<DatasetRow>("SELECT * FROM datasets WHERE name = ?", name));
 const enc = (v: unknown) => (v === undefined ? null : JSON.stringify(v));
 
-function upsertDataset(db: Db, b: Record<string, any>) {
+async function upsertDataset(db: Db, b: Record<string, any>) {
   if (typeof b.name !== "string" || !b.name) throw invalid("name is required");
-  const existing = datasetByName(db, b.name);
+  const existing = (await datasetByName(db, b.name));
   const t = nowIso();
   if (existing) {
-    db.run(
+    (await db.run(
       `UPDATE datasets SET description = COALESCE(?, description), metadata = COALESCE(?, metadata),
          input_schema = COALESCE(?, input_schema), expected_output_schema = COALESCE(?, expected_output_schema),
          updated_at = ? WHERE id = ?`,
       b.description ?? null, enc(b.metadata), enc(b.inputSchema), enc(b.expectedOutputSchema), t, existing.id,
-    );
+    ));
   } else {
-    db.run(
+    (await db.run(
       `INSERT INTO datasets (id, name, description, metadata, input_schema, expected_output_schema, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       newCuid(), b.name, b.description ?? null, enc(b.metadata), enc(b.inputSchema), enc(b.expectedOutputSchema), t, t,
-    );
+    ));
   }
-  return formatDataset(datasetByName(db, b.name)!);
+  return formatDataset((await datasetByName(db, b.name))!);
 }
 
 function pageMeta(q: URLSearchParams, total: number) {
@@ -449,52 +449,52 @@ function pageMeta(q: URLSearchParams, total: number) {
   return { page: pageNo, limit, totalItems: total, totalPages: Math.ceil(total / limit), offset: (pageNo - 1) * limit };
 }
 
-function listDatasets(db: Db, q: URLSearchParams) {
-  const total = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM datasets")!.n;
+async function listDatasets(db: Db, q: URLSearchParams) {
+  const total = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM datasets"))!.n;
   const { offset, ...meta } = pageMeta(q, total);
-  const rows = db.all<DatasetRow>("SELECT * FROM datasets ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", meta.limit, offset);
+  const rows = (await db.all<DatasetRow>("SELECT * FROM datasets ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", meta.limit, offset));
   return { data: rows.map(formatDataset), meta };
 }
 
 const ITEM_SELECT = "SELECT i.*, d.name AS dataset_name FROM dataset_items i JOIN datasets d ON d.id = i.dataset_id";
 
-function upsertItem(db: Db, b: Record<string, any>) {
+async function upsertItem(db: Db, b: Record<string, any>) {
   if (typeof b.datasetName !== "string") throw invalid("datasetName is required");
-  const ds = datasetByName(db, b.datasetName);
+  const ds = (await datasetByName(db, b.datasetName));
   if (!ds) throw notFound("Dataset");
   const id = typeof b.id === "string" && b.id ? b.id : crypto.randomUUID();
   const t = nowIso();
-  const existing = db.get<{ dataset_id: string }>("SELECT dataset_id FROM dataset_items WHERE id = ?", id);
+  const existing = (await db.get<{ dataset_id: string }>("SELECT dataset_id FROM dataset_items WHERE id = ?", id));
   if (existing && existing.dataset_id !== ds.id) throw invalid("dataset item id already exists in another dataset");
-  db.run(
+  (await db.run(
     `INSERT INTO dataset_items (id, dataset_id, input, expected_output, metadata, source_trace_id, source_observation_id,
        status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET input = COALESCE(excluded.input, input),
-       expected_output = COALESCE(excluded.expected_output, expected_output),
-       metadata = COALESCE(excluded.metadata, metadata), source_trace_id = COALESCE(excluded.source_trace_id, source_trace_id),
-       source_observation_id = COALESCE(excluded.source_observation_id, source_observation_id),
+     ON CONFLICT(id) DO UPDATE SET input = COALESCE(excluded.input, dataset_items.input),
+       expected_output = COALESCE(excluded.expected_output, dataset_items.expected_output),
+       metadata = COALESCE(excluded.metadata, dataset_items.metadata), source_trace_id = COALESCE(excluded.source_trace_id, dataset_items.source_trace_id),
+       source_observation_id = COALESCE(excluded.source_observation_id, dataset_items.source_observation_id),
        status = excluded.status, updated_at = excluded.updated_at`,
     id, ds.id, enc(b.input), enc(b.expectedOutput), enc(b.metadata), b.sourceTraceId ?? null,
     b.sourceObservationId ?? null, b.status ?? "ACTIVE", t, t,
-  );
-  return formatItem(db.get(`${ITEM_SELECT} WHERE i.id = ?`, id)!);
+  ));
+  return formatItem((await db.get(`${ITEM_SELECT} WHERE i.id = ?`, id))!);
 }
 
-function listItems(db: Db, q: URLSearchParams) {
+async function listItems(db: Db, q: URLSearchParams) {
   const where: string[] = [];
   const params: Param[] = [];
   const name = q.get("datasetName");
   if (name) {
-    const ds = datasetByName(db, name);
+    const ds = (await datasetByName(db, name));
     if (!ds) throw notFound("Dataset");
     where.push("i.dataset_id = ?"), params.push(ds.id);
   }
   if (q.get("sourceTraceId")) where.push("i.source_trace_id = ?"), params.push(q.get("sourceTraceId")!);
   if (q.get("sourceObservationId")) where.push("i.source_observation_id = ?"), params.push(q.get("sourceObservationId")!);
   const w = where.length ? " WHERE " + where.join(" AND ") : "";
-  const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM dataset_items i${w}`, ...params)!.n;
+  const total = (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM dataset_items i${w}`, ...params))!.n;
   const { offset, ...meta } = pageMeta(q, total);
-  const rows = db.all(`${ITEM_SELECT}${w} ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?`, ...params, meta.limit, offset);
+  const rows = (await db.all(`${ITEM_SELECT}${w} ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?`, ...params, meta.limit, offset));
   return { data: rows.map(formatItem), meta };
 }
 
@@ -505,13 +505,13 @@ function listItems(db: Db, q: URLSearchParams) {
 const itemRoots = (a = "e") => `observations ${a} WHERE ${a}.experiment_id IS NOT NULL AND ${a}.experiment_item_id IS NOT NULL
   AND (${a}.id = ${a}.experiment_item_root_observation_id OR (${a}.experiment_item_root_observation_id IS NULL AND ${a}.parent_observation_id IS NULL))`;
 
-function scoresFor(db: Db, column: "dataset_run_id" | "observation_id", id: string) {
-  return db
-    .all<ScoreRow>(`SELECT * FROM scores WHERE ${column} = ? ORDER BY timestamp, id`, id)
+async function scoresFor(db: Db, column: "dataset_run_id" | "observation_id", id: string) {
+  return (await db
+    .all<ScoreRow>(`SELECT * FROM scores WHERE ${column} = ? ORDER BY timestamp, id`, id))
     .map((s) => formatScore(s, new Set(["core", "subject"])));
 }
 
-function listExperiments(db: Db, q: URLSearchParams) {
+async function listExperiments(db: Db, q: URLSearchParams) {
   const from = requireIsoParam(q, "fromStartTime", true)!;
   const to = requireIsoParam(q, "toStartTime", false);
   const fields = fieldsOf(q, ["core", "metadata", "scores"], ["core"]);
@@ -525,13 +525,13 @@ function listExperiments(db: Db, q: URLSearchParams) {
       MIN(start_time) AS start_time, MAX(COALESCE(end_time, start_time)) AS end_time, COUNT(*) AS item_count,
       MAX(experiment_dataset_id) AS dataset_id, MAX(experiment_metadata) AS metadata
     FROM ${itemRoots()} AND ${where.join(" AND ")} GROUP BY experiment_id)`;
-  const { rows, cursor } = page<Record<string, any>>(
+  const { rows, cursor } = (await page<Record<string, any>>(
     db,
     { from: from_, where: [], params, time: "start_time", id: "id", select: "*, start_time AS __t, id AS __id" },
     q,
     limit,
-  );
-  const data = rows.map((r) => {
+  ));
+  const data = await Promise.all(rows.map(async (r) => {
     const e: Record<string, unknown> = {
       id: r.id,
       name: r.name,
@@ -542,13 +542,13 @@ function listExperiments(db: Db, q: URLSearchParams) {
       datasetId: r.dataset_id ?? null,
     };
     if (fields.has("metadata")) e.metadata = parseJson(r.metadata) ?? {};
-    if (fields.has("scores")) e.scores = scoresFor(db, "dataset_run_id", r.id);
+    if (fields.has("scores")) e.scores = (await scoresFor(db, "dataset_run_id", r.id));
     return e;
-  });
+  }));
   return { data, meta: cursor ? { cursor } : {} };
 }
 
-function listExperimentItems(db: Db, q: URLSearchParams) {
+async function listExperimentItems(db: Db, q: URLSearchParams) {
   const from = requireIsoParam(q, "fromStartTime", true)!;
   const to = requireIsoParam(q, "toStartTime", false);
   const fields = fieldsOf(
@@ -568,13 +568,13 @@ function listExperimentItems(db: Db, q: URLSearchParams) {
     ["traceId", "trace_id"],
   ])
     if (q.get(param)) where.push(`${column} = ?`), params.push(q.get(param)!);
-  const { rows, cursor } = page<ObservationRow>(
+  const { rows, cursor } = (await page<ObservationRow>(
     db,
     { from: `(SELECT * FROM ${itemRoots()} AND ${where.join(" AND ")})`, where: [], params, time: "start_time", id: "id", select: "*, start_time AS __t, id AS __id" },
     q,
     limit,
-  );
-  const data = rows.map((r) => {
+  ));
+  const data = await Promise.all(rows.map(async (r) => {
     const item: Record<string, unknown> = {
       id: r.id,
       traceId: r.trace_id,
@@ -593,9 +593,9 @@ function listExperimentItems(db: Db, q: URLSearchParams) {
     if (fields.has("itemMetadata")) item.experimentItemMetadata = parseJson(r.experiment_item_metadata) ?? {};
     if (fields.has("experimentMetadata"))
       Object.assign(item, { experimentMetadata: parseJson(r.experiment_metadata) ?? {}, experimentDescription: r.experiment_description ?? "" });
-    if (fields.has("scores")) item.scores = scoresFor(db, "observation_id", r.id);
+    if (fields.has("scores")) item.scores = (await scoresFor(db, "observation_id", r.id));
     return item;
-  });
+  }));
   return { data, meta: cursor ? { cursor } : {} };
 }
 
@@ -606,7 +606,10 @@ const routes: [string, RegExp, Handler][] = [];
 const route = (method: string, path: string, h: Handler) =>
   routes.push([method, new RegExp("^" + path.replace(/:[a-zA-Z]+/g, "([^/]+)") + "/?$"), h]);
 
-route("GET", "/api/public/health", () => ok({ status: "OK", version: LANGFUSE_VERSION }));
+route("GET", "/api/public/health", async ({ db }) => {
+  if (db.dialect === "postgres") await db.get("SELECT 1 FROM observations LIMIT 1");
+  return ok({ status: "OK", version: LANGFUSE_VERSION });
+});
 route("GET", "/api/public/ready", () => ok({ status: "OK" }));
 route("GET", "/api/public/projects", () =>
   ok({ data: [{ id: PROJECT.id, name: PROJECT.name, organization: { id: PROJECT.id, name: PROJECT.name }, metadata: {} }] }),
@@ -631,7 +634,7 @@ route("POST", "/api/public/otel/v1/traces", async ({ db, req }) => {
   } catch (e) {
     throw invalid(`request body is not a valid OTLP trace export (${contentType.includes("json") ? "JSON" : "protobuf"}): ${e instanceof Error ? e.message : e}`);
   }
-  ingestTraceRequest(db, body, contentType, {
+  await ingestTraceRequest(db, body, contentType, {
     publicKey: publicKeyOf(req),
     sdkName: req.headers.get("x-langfuse-sdk-name") ?? undefined,
     sdkVersion: req.headers.get("x-langfuse-sdk-version") ?? undefined,
@@ -642,8 +645,8 @@ route("POST", "/api/public/otel/v1/traces", async ({ db, req }) => {
     : new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "application/x-protobuf" } });
 });
 
-route("GET", "/api/public/v2/observations", ({ db, url }) => ok(listObservations(db, url.searchParams)));
-route("GET", "/api/public/v3/scores", ({ db, url }) => ok(listScores(db, url.searchParams)));
+route("GET", "/api/public/v2/observations", async ({ db, url }) => ok((await listObservations(db, url.searchParams))));
+route("GET", "/api/public/v3/scores", async ({ db, url }) => ok((await listScores(db, url.searchParams))));
 route("POST", "/api/public/scores", async ({ db, req }) => {
   let body: unknown;
   try {
@@ -651,72 +654,72 @@ route("POST", "/api/public/scores", async ({ db, req }) => {
   } catch {
     throw invalid("request body must be JSON");
   }
-  if (!Array.isArray(body)) return ok(createScore(db, (body ?? {}) as Record<string, any>));
+  if (!Array.isArray(body)) return ok((await createScore(db, (body ?? {}) as Record<string, any>)));
   // Batch, as the SDKs send it: 202 when all are stored, 207 with errors otherwise.
   const errors: { message: string }[] = [];
-  db.tx(() => {
+  (await db.tx(async () => {
     for (const s of body as Record<string, any>[]) {
       try {
-        createScore(db, s ?? {});
+        (await createScore(db, s ?? {}));
       } catch (e) {
         errors.push({ message: e instanceof HttpError ? JSON.stringify(e.error) : String(e) });
       }
     }
-  });
+  }));
   if (!errors.length) return ok({ message: "Accepted" }, 202);
   return ok({ accepted: (body as unknown[]).length - errors.length, rejected: errors.length, errors }, 207);
 });
-route("DELETE", "/api/public/scores/:id", ({ db, params }) => {
-  if (!db.run("DELETE FROM scores WHERE id = ?", decodeURIComponent(params[0])).changes) throw notFound("Score");
+route("DELETE", "/api/public/scores/:id", async ({ db, params }) => {
+  if (!(await db.run("DELETE FROM scores WHERE id = ?", decodeURIComponent(params[0]))).changes) throw notFound("Score");
   return ok({ message: "Score deleted successfully" });
 });
 
-route("POST", "/api/public/v2/datasets", async ({ db, req }) => ok(upsertDataset(db, await bodyJson(req))));
-route("GET", "/api/public/v2/datasets", ({ db, url }) => ok(listDatasets(db, url.searchParams)));
-route("GET", "/api/public/v2/datasets/:name", ({ db, params }) => {
-  const ds = datasetByName(db, decodeURIComponent(params[0]));
+route("POST", "/api/public/v2/datasets", async ({ db, req }) => ok((await upsertDataset(db, await bodyJson(req)))));
+route("GET", "/api/public/v2/datasets", async ({ db, url }) => ok((await listDatasets(db, url.searchParams))));
+route("GET", "/api/public/v2/datasets/:name", async ({ db, params }) => {
+  const ds = (await datasetByName(db, decodeURIComponent(params[0])));
   if (!ds) throw notFound("Dataset");
   return ok(formatDataset(ds));
 });
-route("DELETE", "/api/public/v2/datasets/:name", ({ db, params }) => {
-  if (!db.run("DELETE FROM datasets WHERE name = ?", decodeURIComponent(params[0])).changes) throw notFound("Dataset");
+route("DELETE", "/api/public/v2/datasets/:name", async ({ db, params }) => {
+  if (!(await db.run("DELETE FROM datasets WHERE name = ?", decodeURIComponent(params[0]))).changes) throw notFound("Dataset");
   return ok({ message: "Dataset deleted successfully" });
 });
-route("POST", "/api/public/dataset-items", async ({ db, req }) => ok(upsertItem(db, await bodyJson(req))));
-route("GET", "/api/public/dataset-items", ({ db, url }) => ok(listItems(db, url.searchParams)));
-route("GET", "/api/public/dataset-items/:id", ({ db, params }) => {
-  const item = db.get(`${ITEM_SELECT} WHERE i.id = ?`, decodeURIComponent(params[0]));
+route("POST", "/api/public/dataset-items", async ({ db, req }) => ok((await upsertItem(db, await bodyJson(req)))));
+route("GET", "/api/public/dataset-items", async ({ db, url }) => ok((await listItems(db, url.searchParams))));
+route("GET", "/api/public/dataset-items/:id", async ({ db, params }) => {
+  const item = (await db.get(`${ITEM_SELECT} WHERE i.id = ?`, decodeURIComponent(params[0])));
   if (!item) throw notFound("Dataset item");
   return ok(formatItem(item));
 });
-route("DELETE", "/api/public/dataset-items/:id", ({ db, params }) => {
-  if (!db.run("DELETE FROM dataset_items WHERE id = ?", decodeURIComponent(params[0])).changes) throw notFound("Dataset item");
+route("DELETE", "/api/public/dataset-items/:id", async ({ db, params }) => {
+  if (!(await db.run("DELETE FROM dataset_items WHERE id = ?", decodeURIComponent(params[0]))).changes) throw notFound("Dataset item");
   return ok({ message: "Dataset item deleted successfully" });
 });
 
-route("GET", "/api/public/experiments", ({ db, url }) => ok(listExperiments(db, url.searchParams)));
-route("GET", "/api/public/experiment-items", ({ db, url }) => ok(listExperimentItems(db, url.searchParams)));
+route("GET", "/api/public/experiments", async ({ db, url }) => ok((await listExperiments(db, url.searchParams))));
+route("GET", "/api/public/experiment-items", async ({ db, url }) => ok((await listExperimentItems(db, url.searchParams))));
 
 // langfuse-lite's own endpoints, for the viewer.
 route("GET", "/", () => new Response(VIEWER_HTML, { headers: { "content-type": "text/html; charset=utf-8" } }));
-route("GET", "/api/lite/status", ({ db }) => ok(sizeStatus(db)));
-route("GET", "/api/lite/roots", ({ db, url }) => ok({ data: listRoots(db, limitOf(url.searchParams, 100, 1000)) }));
-route("GET", "/api/lite/tree/:traceId", ({ db, params }) => {
-  const tree = observationTree(db, decodeURIComponent(params[0]));
+route("GET", "/api/lite/status", async ({ db }) => ok((await sizeStatus(db))));
+route("GET", "/api/lite/roots", async ({ db, url }) => ok({ data: (await listRoots(db, limitOf(url.searchParams, 100, 1000))) }));
+route("GET", "/api/lite/tree/:traceId", async ({ db, params }) => {
+  const tree = (await observationTree(db, decodeURIComponent(params[0])));
   if (!tree) throw notFound("Observations with this trace id");
   return ok(tree);
 });
-route("GET", "/api/lite/experiments", ({ db }) => ok({ data: experimentSummaries(db) }));
-route("GET", "/api/lite/datasets", ({ db }) => ok({ data: datasetSummaries(db) }));
-route("GET", "/api/lite/datasets/:id", ({ db, params }) => {
-  const detail = datasetDetail(db, decodeURIComponent(params[0]));
+route("GET", "/api/lite/experiments", async ({ db }) => ok({ data: (await experimentSummaries(db)) }));
+route("GET", "/api/lite/datasets", async ({ db }) => ok({ data: (await datasetSummaries(db)) }));
+route("GET", "/api/lite/datasets/:id", async ({ db, params }) => {
+  const detail = (await datasetDetail(db, decodeURIComponent(params[0])));
   if (!detail) throw notFound("Dataset");
   return ok(detail);
 });
-route("GET", "/api/lite/compare", ({ db, url }) => {
+route("GET", "/api/lite/compare", async ({ db, url }) => {
   const runs = url.searchParams.getAll("run");
   if (runs.length < 1) throw invalid("pass one or more run=<experiment id or name>");
-  return ok(compareRuns(db, runs));
+  return ok((await compareRuns(db, runs)));
 });
 
 function publicKeyOf(req: Request): string | undefined {
@@ -813,23 +816,23 @@ async function route_(db: Db, req: Request): Promise<Response> {
 
 /** How large the database is and what, if anything, to tell the user about it. Read once by
  * `serve` at start and once per viewer load, never per request. */
-export function sizeStatus(db: Db) {
-  const observations = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM observations")!.n;
-  const bytes = db.get<{ n: number }>("SELECT page_count * page_size AS n FROM pragma_page_count(), pragma_page_size()")!.n;
+export async function sizeStatus(db: Db) {
+  const observations = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM observations"))!.n;
+  const bytes = (await db.get<{ n: number }>(db.dialect === "postgres" ? "SELECT pg_database_size(current_database()) AS n" : "SELECT page_count * page_size AS n FROM pragma_page_count(), pragma_page_size()"))!.n;
   return { observations, bytes, ...dbSize(observations, bytes) };
 }
 
 /** Observations whose parent is not in the database (normally: no parent), newest first,
  * with totals over all observations that share their trace id. */
-export function listRoots(db: Db, limit: number) {
+export async function listRoots(db: Db, limit: number) {
   // Pick the newest roots first (start_time index), then aggregate only their groups.
-  return db.all<Record<string, any>>(
+  return (await db.all<Record<string, any>>(
     `WITH r AS (
        SELECT id, trace_id, name, type, level, start_time, input, output FROM observations o
        WHERE ${ROOT("o")} ORDER BY start_time DESC, id DESC LIMIT ?
      ), g AS (
-       SELECT trace_id, COUNT(*) AS observation_count, SUM(level = 'ERROR') AS error_count,
-         SUM(COALESCE(total_cost, 0)) AS total_cost, SUM(COALESCE(total_usage, 0)) AS total_tokens,
+       SELECT trace_id, COUNT(*) AS observation_count, SUM(CASE WHEN level = 'ERROR' THEN 1 ELSE 0 END) AS error_count,
+         SUM(COALESCE(total_cost, 0)) AS total_cost, CAST(SUM(COALESCE(total_usage, 0)) AS DOUBLE PRECISION) AS total_tokens,
          MAX(trace_name) AS trace_name, MAX(user_id) AS user_id, MAX(session_id) AS session_id,
          MAX(environment) AS environment, MAX(experiment_id) AS experiment_id,
          MAX(COALESCE(end_time, start_time)) AS last_end
@@ -841,7 +844,7 @@ export function listRoots(db: Db, limit: number) {
      FROM r JOIN g ON g.trace_id = r.trace_id
      ORDER BY r.start_time DESC, r.id DESC`,
     limit,
-  );
+  ));
 }
 
 /** An observation without a parent in the database. */
@@ -858,7 +861,7 @@ export type ObservationFilter = {
 };
 
 /** Any observations matching the filters, newest first. */
-export function findObservations(db: Db, f: ObservationFilter, limit: number) {
+export async function findObservations(db: Db, f: ObservationFilter, limit: number) {
   const where: string[] = [];
   const params: Param[] = [];
   const add = (sql: string, v: string | undefined) => {
@@ -871,23 +874,23 @@ export function findObservations(db: Db, f: ObservationFilter, limit: number) {
   add("(experiment_id = ? OR experiment_name = ? OR experiment_name LIKE ? || ' - %')", f.experiment);
   if (f.experiment) params.push(f.experiment, f.experiment);
   add("start_time >= ?", f.since && new Date(f.since).toISOString());
-  return db.all<ObservationRow>(
+  return (await db.all<ObservationRow>(
     `SELECT * FROM observations ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY start_time DESC, id DESC LIMIT ?`,
     ...params,
     limit,
-  );
+  ));
 }
 
 /** Every observation sharing a trace id, with their scores; the id may be a prefix,
  * or the id of one of the observations. */
-export function observationTree(db: Db, id: string) {
+export async function observationTree(db: Db, id: string) {
   const traceId =
-    db.get<{ t: string }>("SELECT trace_id AS t FROM observations WHERE trace_id = ? LIMIT 1", id)?.t ??
-    db.get<{ t: string }>("SELECT trace_id AS t FROM observations WHERE id = ? LIMIT 1", id)?.t;
+    (await db.get<{ t: string }>("SELECT trace_id AS t FROM observations WHERE trace_id = ? LIMIT 1", id))?.t ??
+    (await db.get<{ t: string }>("SELECT trace_id AS t FROM observations WHERE id = ? LIMIT 1", id))?.t;
   if (!traceId) return null;
-  const rows = db.all<ObservationRow>("SELECT * FROM observations WHERE trace_id = ? ORDER BY start_time, id", traceId);
+  const rows = (await db.all<ObservationRow>("SELECT * FROM observations WHERE trace_id = ? ORDER BY start_time, id", traceId));
   const all = new Set(OBSERVATION_FIELDS);
-  const scores = db.all<ScoreRow>("SELECT * FROM scores WHERE trace_id = ? ORDER BY timestamp", traceId);
+  const scores = (await db.all<ScoreRow>("SELECT * FROM scores WHERE trace_id = ? ORDER BY timestamp", traceId));
   return {
     traceId,
     observations: rows.map((r) => formatObservation(r, all)),
@@ -896,13 +899,13 @@ export function observationTree(db: Db, id: string) {
 }
 
 /** Datasets with item counts and the experiment runs made on them. */
-export function datasetSummaries(db: Db) {
-  const runs = experimentSummaries(db);
-  return db
+export async function datasetSummaries(db: Db) {
+  const runs = (await experimentSummaries(db));
+  return (await db
     .all<Record<string, any>>(
       `SELECT d.*, COUNT(i.id) AS items, SUM(CASE WHEN i.status = 'ARCHIVED' THEN 1 ELSE 0 END) AS archived
        FROM datasets d LEFT JOIN dataset_items i ON i.dataset_id = d.id GROUP BY d.id ORDER BY d.created_at DESC`,
-    )
+    ))
     .map((d) => {
       const own = runs.filter((r) => r.dataset_id === d.id);
       return {
@@ -919,20 +922,20 @@ export function datasetSummaries(db: Db) {
 }
 
 /** One dataset: its fields, items (oldest first, as created) and runs (newest first). */
-export function datasetDetail(db: Db, id: string) {
-  const d = db.get<DatasetRow>("SELECT * FROM datasets WHERE id = ?", id);
+export async function datasetDetail(db: Db, id: string) {
+  const d = (await db.get<DatasetRow>("SELECT * FROM datasets WHERE id = ?", id));
   if (!d) return null;
-  const items = db.all(`${ITEM_SELECT} WHERE i.dataset_id = ? ORDER BY i.created_at, i.id`, id).map(formatItem);
+  const items = (await db.all(`${ITEM_SELECT} WHERE i.dataset_id = ? ORDER BY i.created_at, i.id`, id)).map(formatItem);
   const sourceTraceIds = new Set(
-    db.all<{ id: string }>(
+    (await db.all<{ id: string }>(
       `SELECT DISTINCT trace_id AS id FROM observations WHERE trace_id IN (SELECT source_trace_id FROM dataset_items WHERE dataset_id = ?)`,
       id,
-    ).map((r) => r.id),
+    )).map((r) => r.id),
   );
-  const runItems = db.all<{ item: string; n: number }>(
+  const runItems = (await db.all<{ item: string; n: number }>(
     `SELECT experiment_item_id AS item, COUNT(DISTINCT experiment_id) AS n FROM ${itemRoots()} AND e.experiment_dataset_id = ? GROUP BY 1`,
     id,
-  );
+  ));
   const runsPerItem = new Map(runItems.map((r) => [r.item, r.n]));
   return {
     ...formatDataset(d),
@@ -942,35 +945,35 @@ export function datasetDetail(db: Db, id: string) {
       // Only link a source trace that is in this database.
       sourceTraceAvailable: Boolean(i.sourceTraceId && sourceTraceIds.has(i.sourceTraceId)),
     })),
-    runs: experimentSummaries(db).filter((r) => r.dataset_id === id),
+    runs: (await experimentSummaries(db)).filter((r) => r.dataset_id === id),
   };
 }
 
 /** The viewer with its data embedded: one HTML file that works without a server. */
-export function exportViewer(db: Db, limit: number): { html: string; groups: number; runs: number } {
-  const roots = listRoots(db, limit);
-  const experiments = experimentSummaries(db);
+export async function exportViewer(db: Db, limit: number): Promise<{ html: string; groups: number; runs: number }> {
+  const roots = (await listRoots(db, limit));
+  const experiments = (await experimentSummaries(db));
   // The observations of the exported runs are included even when older than the newest `limit`.
   const runTraceIds = experiments.length
-    ? db.all<{ trace_id: string }>(
+    ? (await db.all<{ trace_id: string }>(
         `SELECT DISTINCT trace_id FROM observations WHERE experiment_id IN (${experiments.map(() => "?").join(",")})`,
         ...experiments.map((e) => e.id),
-      ).map((r) => r.trace_id)
+      )).map((r) => r.trace_id)
     : [];
   const trees: Record<string, unknown> = {};
-  for (const id of new Set([...roots.map((r) => r.trace_id), ...runTraceIds])) trees[id] = observationTree(db, id);
-  const datasets = datasetSummaries(db);
+  for (const id of new Set([...roots.map((r) => r.trace_id), ...runTraceIds])) trees[id] = (await observationTree(db, id));
+  const datasets = (await datasetSummaries(db));
   const datasetDetails: Record<string, unknown> = {};
-  for (const d of datasets) datasetDetails[d.id] = datasetDetail(db, d.id);
+  for (const d of datasets) datasetDetails[d.id] = (await datasetDetail(db, d.id));
   const data = {
     exportedAt: new Date().toISOString(),
-    status: sizeStatus(db),
+    status: (await sizeStatus(db)),
     roots,
     trees,
     experiments,
     datasets,
     datasetDetails,
-    compare: experiments.length ? compareRuns(db, experiments.map((e) => e.id)) : { runs: [], items: [] },
+    compare: experiments.length ? await compareRuns(db, experiments.map((e) => e.id)) : { runs: [], items: [] },
   };
   // U+2028/2029 are line terminators in older JS engines; `<` must not close the script element.
   const json = JSON.stringify(data).replace(/[<\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
@@ -981,8 +984,8 @@ export function exportViewer(db: Db, limit: number): { html: string; groups: num
 
 // ---------------------------------------------------------------- run summaries (CLI, viewer)
 
-export function experimentSummaries(db: Db) {
-  return db
+export async function experimentSummaries(db: Db) {
+  return await Promise.all((await db
     .all<Record<string, any>>(
       `SELECT x.*, d.name AS dataset_name,
          (SELECT SUM(COALESCE(total_cost, 0)) FROM observations c WHERE c.experiment_id = x.id) AS total_cost
@@ -990,58 +993,58 @@ export function experimentSummaries(db: Db) {
          SELECT r.experiment_id AS id, MAX(r.experiment_name) AS name, MAX(r.experiment_dataset_id) AS dataset_id,
            MIN(r.start_time) AS start_time, COUNT(*) AS items,
            SUM(CASE WHEN r.level = 'ERROR' THEN 1 ELSE 0 END) AS errors,
-           AVG((julianday(COALESCE(r.end_time, r.start_time)) - julianday(r.start_time)) * 86400) AS avg_latency
+           ${db.dialect === 'postgres' ? "AVG(EXTRACT(EPOCH FROM (COALESCE(r.end_time, r.start_time)::timestamptz - r.start_time::timestamptz)))" : "AVG((julianday(COALESCE(r.end_time, r.start_time)) - julianday(r.start_time)) * 86400)"} AS avg_latency
          FROM ${itemRoots("r")}
          GROUP BY r.experiment_id
        ) x LEFT JOIN datasets d ON d.id = x.dataset_id
        ORDER BY x.start_time DESC`,
-    )
-    .map((r): Record<string, any> => ({ ...r, scores: runScoreAverages(db, r.id) }));
+    ))
+    .map(async (r): Promise<Record<string, any>> => ({ ...r, scores: (await runScoreAverages(db, r.id)) })));
 }
 
 /** Average of each numeric score over a run's items, plus run-level scores. */
-function runScoreAverages(db: Db, experimentId: string) {
+async function runScoreAverages(db: Db, experimentId: string) {
   const out: Record<string, number | string> = {};
-  for (const s of db.all<{ name: string; avg: number | null; n: number }>(
+  for (const s of (await db.all<{ name: string; avg: number | null; n: number }>(
     `SELECT s.name, AVG(s.value) AS avg, COUNT(*) AS n FROM scores s
      JOIN observations e ON e.id = s.observation_id WHERE e.experiment_id = ? AND s.value IS NOT NULL GROUP BY s.name`,
     experimentId,
-  ))
+  )))
     if (s.avg != null) out[s.name] = s.avg;
-  for (const s of db.all<ScoreRow>("SELECT * FROM scores WHERE dataset_run_id = ?", experimentId))
+  for (const s of (await db.all<ScoreRow>("SELECT * FROM scores WHERE dataset_run_id = ?", experimentId)))
     out[s.name] = scoreValue(s);
   return out;
 }
 
-export function resolveRun(db: Db, ref: string): string {
-  const exact = db.get<{ id: string }>("SELECT experiment_id AS id FROM observations WHERE experiment_id = ? LIMIT 1", ref);
+export async function resolveRun(db: Db, ref: string): Promise<string> {
+  const exact = (await db.get<{ id: string }>("SELECT experiment_id AS id FROM observations WHERE experiment_id = ? LIMIT 1", ref));
   if (exact) return exact.id;
-  const byName = db.all<{ id: string }>(
+  const byName = (await db.all<{ id: string }>(
     `SELECT experiment_id AS id, MIN(start_time) AS t FROM observations WHERE experiment_name = ? OR experiment_name LIKE ? || ' - %'
      GROUP BY experiment_id ORDER BY t DESC`,
     ref,
     ref,
-  );
+  ));
   if (!byName.length) throw notFound(`Experiment run "${ref}"`);
   return byName[0].id;
 }
 
 /** Per item: each run's output, scores, latency and cost, side by side. */
-export function compareRuns(db: Db, refs: string[]) {
-  const runIds = refs.map((r) => resolveRun(db, r));
+export async function compareRuns(db: Db, refs: string[]) {
+  const runIds = await Promise.all(refs.map(async (r) => (await resolveRun(db, r))));
   const items = new Map<string, Record<string, any>>();
-  const runs = runIds.map((id) => {
-    const rows = db.all<ObservationRow>(
+  const runs = await Promise.all(runIds.map(async (id) => {
+    const rows = (await db.all<ObservationRow>(
       `SELECT r.*, (SELECT SUM(COALESCE(total_cost, 0)) FROM observations c WHERE c.trace_id = r.trace_id) AS trace_cost
        FROM ${itemRoots("r")}
          AND r.experiment_id = ?`,
       id,
-    );
+    ));
     for (const r of rows) {
       const key = r.experiment_item_id;
       const item = items.get(key) ?? { itemId: key, input: r.input, expectedOutput: r.experiment_item_expected_output, runs: {} };
       const scores: Record<string, unknown> = {};
-      for (const s of db.all<ScoreRow>("SELECT * FROM scores WHERE observation_id = ? OR (trace_id = ? AND observation_id IS NULL)", r.id, r.trace_id))
+      for (const s of (await db.all<ScoreRow>("SELECT * FROM scores WHERE observation_id = ? OR (trace_id = ? AND observation_id IS NULL)", r.id, r.trace_id)))
         scores[s.name] = scoreValue(s);
       item.runs[id] = {
         traceId: r.trace_id,
@@ -1054,7 +1057,7 @@ export function compareRuns(db: Db, refs: string[]) {
       items.set(key, item);
     }
     const name = rows[0]?.experiment_name ?? id;
-    return { id, name, summary: runScoreAverages(db, id) };
-  });
+    return { id, name, summary: (await runScoreAverages(db, id)) };
+  }));
   return { runs, items: [...items.values()] };
 }

@@ -32,36 +32,36 @@ const apiKey = (env: Env) => env.LANGFUSE_LITE_TELEMETRY_KEY ?? POSTHOG_KEY;
 
 export function telemetryEnabled(env: Env = process.env): boolean {
   if (!apiKey(env)) return false;
-  if (off(env.TELEMETRY_ENABLED) || on(env.DO_NOT_TRACK) || on(env.CI)) return false;
+  if (off(env.LANGFUSE_LITE_TELEMETRY) || off(env.TELEMETRY_ENABLED) || on(env.DO_NOT_TRACK) || on(env.CI)) return false;
   return true;
 }
 
 /** A random id per database, so distinct databases can be counted without identifying anyone. */
-function installId(db: Db): string {
-  const stored = db.get<{ value: string }>("SELECT value FROM lite_meta WHERE key = 'telemetry_id'")?.value;
+async function installId(db: Db): Promise<string> {
+  const stored = (await db.get<{ value: string }>("SELECT value FROM lite_meta WHERE key = 'telemetry_id'"))?.value;
   if (stored) return stored;
   const id = crypto.randomUUID();
-  db.run("INSERT OR REPLACE INTO lite_meta (key, value) VALUES ('telemetry_id', ?)", id);
+  (await db.run("INSERT INTO lite_meta (key, value) VALUES ('telemetry_id', ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", id));
   return id;
 }
 
 /** Counts only. SDK names and versions come from the SDK's own headers. */
-export function usageTotals(db: Db) {
-  const n = (sql: string) => db.get<{ n: number }>(sql)?.n ?? 0;
+export async function usageTotals(db: Db) {
+  const n = async (sql: string) => (await db.get<{ n: number }>(sql))?.n ?? 0;
   return {
-    observations: n("SELECT COUNT(*) AS n FROM observations"),
-    traces: n("SELECT COUNT(DISTINCT trace_id) AS n FROM observations"),
-    scores: n("SELECT COUNT(*) AS n FROM scores"),
-    datasets: n("SELECT COUNT(*) AS n FROM datasets"),
-    dataset_items: n("SELECT COUNT(*) AS n FROM dataset_items"),
-    experiment_runs: n("SELECT COUNT(DISTINCT experiment_id) AS n FROM observations WHERE experiment_id IS NOT NULL"),
-    otlp_requests: n("SELECT COUNT(*) AS n FROM otlp_requests"),
-    otlp_requests_pushed: n("SELECT COUNT(*) AS n FROM otlp_requests WHERE pushed_at IS NOT NULL"),
-    sdks: db
+    observations: await n("SELECT COUNT(*) AS n FROM observations"),
+    traces: await n("SELECT COUNT(DISTINCT trace_id) AS n FROM observations"),
+    scores: await n("SELECT COUNT(*) AS n FROM scores"),
+    datasets: await n("SELECT COUNT(*) AS n FROM datasets"),
+    dataset_items: await n("SELECT COUNT(*) AS n FROM dataset_items"),
+    experiment_runs: await n("SELECT COUNT(DISTINCT experiment_id) AS n FROM observations WHERE experiment_id IS NOT NULL"),
+    otlp_requests: await n("SELECT COUNT(*) AS n FROM otlp_requests"),
+    otlp_requests_pushed: await n("SELECT COUNT(*) AS n FROM otlp_requests WHERE pushed_at IS NOT NULL"),
+    sdks: (await db
       .all<{ sdk: string }>(
         `SELECT DISTINCT ingestion_sdk_name || '@' || COALESCE(ingestion_sdk_version, '?') AS sdk
          FROM observations WHERE ingestion_sdk_name IS NOT NULL LIMIT 20`,
-      )
+      ))
       .map((r) => r.sdk),
   };
 }
@@ -160,13 +160,13 @@ export async function postViaProxy(target: URL, proxy: URL, body: string, timeou
 
 /** Sends one event; never throws and never takes longer than the timeout. */
 export async function capture(db: Db, event: string, properties: Record<string, unknown> = {}, env: Env = process.env): Promise<boolean> {
-  if (!telemetryEnabled(env)) return false;
+  if (db.dialect === "postgres" || !telemetryEnabled(env)) return false;
   try {
     const url = new URL(env.LANGFUSE_LITE_TELEMETRY_URL ?? DEFAULT_URL);
     const body = JSON.stringify({
       api_key: apiKey(env),
       event,
-      distinct_id: installId(db),
+      distinct_id: (await installId(db)),
       timestamp: new Date().toISOString(),
       // No person profile and no location lookup: the events are anonymous counts.
       properties: { ...runtime(), ...properties, $process_person_profile: false, $geoip_disable: true },
@@ -185,32 +185,32 @@ export async function capture(db: Db, event: string, properties: Record<string, 
   }
 }
 
-const lastRequestId = (db: Db) => db.get<{ id: number | null }>("SELECT MAX(id) AS id FROM otlp_requests")?.id ?? 0;
+const lastRequestId = async (db: Db) => (await db.get<{ id: number | null }>("SELECT MAX(id) AS id FROM otlp_requests"))?.id ?? 0;
 
 /** Telemetry for a running server. Returns a function that stops it. */
-export function startServeTelemetry(db: Db, opts: { loopback: boolean; firstDataDelayMs?: number; heartbeatMs?: number }, env: Env = process.env): () => void {
-  if (!telemetryEnabled(env)) return () => {};
-  void capture(db, "langfuse_lite:serve_started", { ...usageTotals(db), loopback: opts.loopback }, env);
-  const atStart = lastRequestId(db);
+export async function startServeTelemetry(db: Db, opts: { loopback: boolean; firstDataDelayMs?: number; heartbeatMs?: number }, env: Env = process.env): Promise<() => void> {
+  if (db.dialect === "postgres" || !telemetryEnabled(env)) return () => {};
+  void capture(db, "langfuse_lite:serve_started", { ...(await usageTotals(db)), loopback: opts.loopback }, env);
+  const atStart = (await lastRequestId(db));
   let reported = atStart;
   let sentFirst = false;
   const firstDelay = opts.firstDataDelayMs ?? FIRST_DATA_DELAY_MS;
-  const check = setInterval(() => {
+  const check = setInterval(async () => {
     try {
-      if (sentFirst || lastRequestId(db) === atStart) return;
+      if (sentFirst || (await lastRequestId(db)) === atStart) return;
       sentFirst = true;
-      reported = lastRequestId(db);
-      void capture(db, "langfuse_lite:first_data", usageTotals(db), env);
+      reported = (await lastRequestId(db));
+      void capture(db, "langfuse_lite:first_data", (await usageTotals(db)), env);
     } catch {
       // a busy database is no reason to disturb the server
     }
   }, firstDelay);
-  const heartbeat = setInterval(() => {
+  const heartbeat = setInterval(async () => {
     try {
-      const latest = lastRequestId(db);
+      const latest = (await lastRequestId(db));
       if (latest === reported) return;
       reported = latest;
-      void capture(db, "langfuse_lite:heartbeat", usageTotals(db), env);
+      void capture(db, "langfuse_lite:heartbeat", (await usageTotals(db)), env);
     } catch {
       // as above
     }

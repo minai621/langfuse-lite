@@ -1,19 +1,22 @@
-// SQLite behind one small interface, on Node's built-in node:sqlite (22.13+)
-// or Bun's built-in bun:sqlite, so the same code runs on both.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { Pool, types, type PoolClient } from "pg";
+// One asynchronous interface for PostgreSQL and the built-in SQLite drivers.
 
 export type Param = string | number | bigint | null | Uint8Array;
 export interface Db {
-  exec(sql: string): void;
-  run(sql: string, ...params: Param[]): { changes: number };
-  all<T = Record<string, unknown>>(sql: string, ...params: Param[]): T[];
-  get<T = Record<string, unknown>>(sql: string, ...params: Param[]): T | undefined;
-  tx<T>(fn: () => T): T;
-  close(): void;
+  readonly dialect: "postgres" | "sqlite";
+  exec(sql: string): Promise<void>;
+  run(sql: string, ...params: Param[]): Promise<{ changes: number }>;
+  all<T = Record<string, unknown>>(sql: string, ...params: Param[]): Promise<T[]>;
+  get<T = Record<string, unknown>>(sql: string, ...params: Param[]): Promise<T | undefined>;
+  tx<T>(fn: () => Promise<T>): Promise<T>;
+  close(): Promise<void>;
 }
 
 type Stmt = { run(...p: Param[]): unknown; all(...p: Param[]): unknown[]; get(...p: Param[]): unknown };
 
 export async function openDb(path: string, { readOnly = false } = {}): Promise<Db> {
+  if (/^postgres(?:ql)?:/.test(path)) return postgresDb(path, readOnly);
   let raw: { exec(sql: string): void; prepare(sql: string): Stmt; close(): void };
   let changes: () => number;
   if (typeof (globalThis as { Bun?: unknown }).Bun !== "undefined") {
@@ -34,34 +37,41 @@ export async function openDb(path: string, { readOnly = false } = {}): Promise<D
     if (!s) cache.set(sql, (s = raw.prepare(sql)));
     return s;
   };
-  let depth = 0;
+  const transaction = new AsyncLocalStorage<boolean>();
+  let queue: Promise<unknown> = Promise.resolve();
+  function exclusive<T>(fn: () => T | Promise<T>): Promise<T> {
+    if (transaction.getStore()) return Promise.resolve().then(fn);
+    const result = queue.then(fn, fn);
+    queue = result.catch(() => undefined);
+    return result;
+  }
   const db: Db = {
-    exec: (sql) => raw.exec(sql),
-    run: (sql, ...p) => {
+    dialect: "sqlite",
+    exec: (sql) => exclusive(() => { raw.exec(sql); }),
+    run: (sql, ...p) => exclusive(() => {
       stmt(sql).run(...p);
       return { changes: changes() };
-    },
-    all: <T>(sql: string, ...p: Param[]) => stmt(sql).all(...p) as T[],
-    get: <T>(sql: string, ...p: Param[]) => (stmt(sql).get(...p) ?? undefined) as T | undefined,
+    }),
+    all: <T>(sql: string, ...p: Param[]) => exclusive(() => stmt(sql).all(...p) as T[]),
+    get: <T>(sql: string, ...p: Param[]) => exclusive(() => (stmt(sql).get(...p) ?? undefined) as T | undefined),
     tx: (fn) => {
-      if (depth > 0) return fn();
-      raw.exec("BEGIN IMMEDIATE");
-      depth++;
-      try {
-        const out = fn();
-        raw.exec("COMMIT");
-        return out;
-      } catch (e) {
-        raw.exec("ROLLBACK");
-        throw e;
-      } finally {
-        depth--;
-      }
+      if (transaction.getStore()) return fn();
+      return exclusive(() => transaction.run(true, async () => {
+        raw.exec("BEGIN IMMEDIATE");
+        try {
+          const result = await fn();
+          raw.exec("COMMIT");
+          return result;
+        } catch (error) {
+          raw.exec("ROLLBACK");
+          throw error;
+        }
+      }));
     },
-    close: () => raw.close(),
+    close: () => exclusive(() => raw.close()),
   };
-  db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-  if (!readOnly) db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+  await db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+  if (!readOnly) await db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
   return db;
 }
 
@@ -73,4 +83,45 @@ function silenceSqliteWarning() {
     if (text && text.includes("SQLite")) return;
     return (original as (...a: unknown[]) => void).call(process, warning, ...rest);
   }) as typeof process.emitWarning;
+}
+
+// Number-valued counts keep the public API equal to SQLite's numeric aggregates.
+types.setTypeParser(20, value => {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n)) throw new Error("PostgreSQL integer exceeds JavaScript safe range");
+  return n;
+});
+function placeholders(sql: string) {
+  let n = 0;
+  return sql.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|\?/g, token => token === "?" ? "$" + ++n : token);
+}
+async function postgresDb(url: string, readOnly: boolean): Promise<Db> {
+  const pool = new Pool({ connectionString: url, max: 6, connectionTimeoutMillis: 5000,
+    options: readOnly ? "-c default_transaction_read_only=on" : undefined });
+  const context = new AsyncLocalStorage<PoolClient>();
+  const query = (sql: string, params: Param[] = []) =>
+    (context.getStore() ?? pool).query(params.length ? placeholders(sql) : sql, params.map(p => p instanceof Uint8Array ? Buffer.from(p) : p));
+  pool.on("error", () => console.error("Removed disconnected PostgreSQL client"));
+  try { await pool.query("SELECT 1"); } catch (err) { await pool.end(); throw err; }
+  return {
+    dialect: "postgres",
+    exec: async sql => { await query(sql); },
+    run: async (sql, ...params) => ({ changes: (await query(sql, params)).rowCount ?? 0 }),
+    all: async <T>(sql: string, ...params: Param[]) => (await query(sql, params)).rows as T[],
+    get: async <T>(sql: string, ...params: Param[]) => (await query(sql, params)).rows[0] as T | undefined,
+    tx: async fn => {
+      if (context.getStore()) return fn();
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await context.run(client, fn);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally { client.release(); }
+    },
+    close: () => pool.end(),
+  };
 }
